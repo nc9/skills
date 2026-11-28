@@ -23,11 +23,13 @@ Windows (PowerShell): `uv run "<skill dir>\scripts\chrome-agents" list`, and `..
 ```json
 {
   "projects": {
-    "acme":   {"port": 9228, "account": "you@acme.com",   "repos": ["~/Projects/acme"]},
-    "widget": {"port": 9229, "account": "you@widget.dev", "repos": ["~/Projects/widget"]}
+    "acme":   {"port": 9228, "account": "you@acme.com",   "repos": ["~/Projects/acme"],   "desktop": 2},
+    "widget": {"port": 9229, "account": "you@widget.dev", "repos": ["~/Projects/widget"], "desktop": 3}
   }
 }
 ```
+
+`desktop` is optional, and macOS only: the Mission Control desktop the browser lives on (see "Desktops" below).
 
 ## Add a project
 
@@ -41,6 +43,7 @@ Windows (PowerShell): `uv run "<skill dir>\scripts\chrome-agents" list`, and `..
    ```
    - A copied profile keeps its extensions installed but disabled (they need **Repair**).
    - **Logins never carry over.**
+   - **Account bookmarks don't come with the copy:** Chrome drops the bookmarks stored for a signed-in Chrome account. Once the browser runs, `chrome-agents bookmarks acme --from "<the same folder>"` re-creates them, plus any local ones missing, in a background tab. It skips bookmarks already there, so it's safe to re-run.
    - Copying a profile that's open may skip a few changing files, which is harmless.
 4. **Start it:** `chrome-agents start acme`. It opens in the background.
 5. **First run, by the user:**
@@ -67,6 +70,18 @@ Windows (PowerShell): `uv run "<skill dir>\scripts\chrome-agents" list`, and `..
 **macOS notes:**
 - A wrapper whose `Contents` is a symlink launches as the real Chrome, so it can't carry a badge. That's why the copies are clones.
 - The custom icon breaks the copy's static code seal; the vendor-signed executable and its Team ID are unchanged. Check that your password manager's browser integration still connects in each new copy.
+
+## Desktops (macOS)
+
+If you keep each project on its own Mission Control desktop, set `desktop` per project in `projects.json`.
+
+- `chrome-agents list` shows the desktop each running browser's windows are on, and flags one that's elsewhere: `4 (belongs on 2)`.
+- After `start` launches a stopped browser, it warns if the windows opened on another desktop.
+- The focus guard turns every agent request for a new window into a background tab in an existing window. A new window would otherwise open on whatever desktop you're looking at.
+
+What it can't do: macOS gives no supported way to move another app's window to a desktop (it needs SIP disabled), and Dock "Assign To" works per app bundle ID, which every Chrome copy shares. Session restore puts a freshly launched browser on the desktop you're on. So drag it to its desktop once, in Mission Control, and it stays there while it runs. Nothing in chrome-agents quits a running browser.
+
+Detection reads window positions through the private SkyLight framework, read-only. If that ever fails, the column shows `-` and nothing else changes.
 
 ## Browser switchers
 

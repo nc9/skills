@@ -207,6 +207,97 @@ def running_pid(name: str) -> bool:
     return bool(r.stdout.strip())
 
 
+def project_pids(name: str) -> set[int]:
+    needle = f"--user-data-dir={profile_dir(name)} "
+    if SYSTEM == "Windows":
+        return set()
+    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+    pids = set()
+    for line in out.splitlines():
+        pid, _, cmd = line.strip().partition(" ")
+        if needle in cmd + " ":
+            pids.add(int(pid))
+    return pids
+
+
+# ---------- desktops (macOS Spaces) ----------
+# Read-only: which desktop (Mission Control Space) holds a project's windows. macOS 15 offers no way to move
+# another app's window to a desktop without disabling SIP, so chrome-agents reports where a browser is against the
+# optional "desktop" in projects.json, and the user drags it once. Any failure here turns the feature off.
+def window_desktops(pids: set[int]) -> tuple[set[int], int | None] | None:
+    """(desktop numbers holding these processes' normal windows, the user's current desktop), or None."""
+    if SYSTEM != "Darwin" or not pids:
+        return None
+    try:
+        import ctypes
+        import ctypes.util
+
+        V = ctypes.c_void_p
+        cf = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreFoundation"))
+        cg = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreGraphics"))
+        sky = ctypes.cdll.LoadLibrary("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight")
+        for lib, fn, res, args in [
+            (cf, "CFArrayGetCount", ctypes.c_long, [V]), (cf, "CFArrayGetValueAtIndex", V, [V, ctypes.c_long]),
+            (cf, "CFDictionaryGetValue", V, [V, V]), (cf, "CFNumberGetValue", ctypes.c_bool, [V, ctypes.c_int, V]),
+            (cf, "CFNumberCreate", V, [V, ctypes.c_int, V]), (cf, "CFArrayCreate", V, [V, V, ctypes.c_long, V]),
+            (cf, "CFStringCreateWithCString", V, [V, ctypes.c_char_p, ctypes.c_uint32]),
+            (cg, "CGWindowListCopyWindowInfo", V, [ctypes.c_uint32, ctypes.c_uint32]),
+            (sky, "SLSMainConnectionID", ctypes.c_int, []), (sky, "SLSCopyManagedDisplaySpaces", V, [ctypes.c_int]),
+            (sky, "SLSCopySpacesForWindows", V, [ctypes.c_int, ctypes.c_int, V]),
+        ]:
+            getattr(lib, fn).restype, getattr(lib, fn).argtypes = res, args
+
+        keys: dict[str, int] = {}
+
+        def get(d: int, k: str) -> int:
+            if k not in keys:
+                keys[k] = cf.CFStringCreateWithCString(None, k.encode(), 0x08000100)
+            return cf.CFDictionaryGetValue(d, keys[k])
+
+        def num(ref: int | None) -> int:
+            v = ctypes.c_int64(0)
+            if ref:
+                cf.CFNumberGetValue(ref, 4, ctypes.byref(v))
+            return v.value
+
+        def items(a: int | None) -> list:
+            return [cf.CFArrayGetValueAtIndex(a, i) for i in range(cf.CFArrayGetCount(a))] if a else []
+
+        cid = sky.SLSMainConnectionID()
+        number, current, n = {}, None, 0
+        for display in items(sky.SLSCopyManagedDisplaySpaces(cid)):
+            for space in items(get(display, "Spaces")):
+                if num(get(space, "type")) == 0:  # a desktop; full-screen apps have their own type
+                    n += 1
+                    number[num(get(space, "ManagedSpaceID"))] = n
+            cur = get(display, "Current Space")
+            if cur and current is None:
+                current = number.get(num(get(cur, "ManagedSpaceID")))
+        found: set[int] = set()
+        for w in items(cg.CGWindowListCopyWindowInfo(0, 0)):
+            if num(get(w, "kCGWindowOwnerPID")) not in pids or num(get(w, "kCGWindowLayer")) != 0:
+                continue
+            wid = ctypes.c_int64(num(get(w, "kCGWindowNumber")))
+            arr = (V * 1)(cf.CFNumberCreate(None, 4, ctypes.byref(wid)))
+            for sid in items(sky.SLSCopySpacesForWindows(cid, 7, cf.CFArrayCreate(None, arr, 1, None))):
+                if num(sid) in number:
+                    found.add(number[num(sid)])
+        return found, current
+    except Exception:
+        return None
+
+
+def desktop_note(name: str) -> str | None:
+    """A one-line warning when a project's browser is not on its configured desktop."""
+    want = project_cfg(name).get("desktop")
+    got = window_desktops(project_pids(name)) if want else None
+    if not got or not got[0] or int(want) in got[0]:
+        return None
+    on = ", ".join(map(str, sorted(got[0])))
+    return (f"{name}: browser window is on desktop {on}, but it belongs on desktop {want}. Drag it there once in "
+            "Mission Control; it stays there while the browser runs.")
+
+
 def start(name: str, quiet: bool = False) -> int:
     cfg = project_cfg(name)
     port = int(cfg["port"])
@@ -236,6 +327,11 @@ def start(name: str, quiet: bool = False) -> int:
             time.sleep(1)
         else:
             sys.exit(f"{name} chrome did not open CDP on {back} within 30 s")
+        if SYSTEM == "Darwin" and cfg.get("desktop"):
+            time.sleep(2)  # let session restore open the windows
+            note = desktop_note(name)
+            if note:
+                print(note, file=sys.stderr)
     ensure_guard(name, port)
     if not quiet:
         print(f"{name} chrome up on {port} (focus guard on; Chrome itself on {back})")
@@ -299,7 +395,9 @@ async def run_guard(front: int, back: int) -> None:
                             await client.send_str(json.dumps(reply))
                             continue
                         if method == "Target.createTarget":
-                            data.setdefault("params", {})["background"] = True
+                            # A background tab in an existing window. A new window would open on whatever desktop
+                            # the user is looking at, not the one the browser lives on.
+                            data.setdefault("params", {}).update(background=True, newWindow=False)
                         await chrome.send_str(json.dumps(data))
                     await chrome.close()
 
@@ -368,6 +466,85 @@ def ab(argv: list[str]) -> None:
     os.execv(agent_browser, [agent_browser, "--cdp", str(port), *rest])
 
 
+# ---------- bookmarks import ----------
+# A copied profile keeps local bookmarks, but Chrome drops "account" bookmarks (those stored for a signed-in Chrome
+# account) when the copy is not signed in. This re-creates them through the browser's own bookmarks API, in a
+# background chrome://bookmarks tab, so it works while the browser runs and skips ones already there.
+IMPORT_JS = """(async (src) => {
+  const bm = chrome.bookmarks, call = (f, ...a) => new Promise(r => f.call(bm, ...a, r));
+  const roots = (await call(bm.getTree))[0].children;
+  const dest = {bookmark_bar: roots[0], other: roots[1], synced: roots[2] || roots[1]};
+  let added = 0, skipped = 0;
+  async function put(nodes, parentId) {
+    const have = await call(bm.getChildren, parentId);
+    for (const n of nodes) {
+      if (n.type === "url") {
+        if (have.some(e => e.url === n.url)) { skipped++; continue; }
+        await call(bm.create, {parentId, title: n.name || "", url: n.url}); added++;
+      } else if (n.type === "folder") {
+        const f = have.find(e => !e.url && e.title === n.name) || await call(bm.create, {parentId, title: n.name || ""});
+        await put(n.children || [], f.id);
+      }
+    }
+  }
+  for (const [k, nodes] of Object.entries(src)) await put(nodes, dest[k].id);
+  return {added, skipped};
+})"""
+
+
+def read_bookmarks(folder: Path) -> dict[str, list]:
+    src: dict[str, list] = {"bookmark_bar": [], "other": [], "synced": []}
+    for f in ("Bookmarks", "AccountBookmarks"):
+        try:
+            roots = json.loads((folder / f).read_text())["roots"]
+        except Exception:
+            continue
+        for k in src:
+            if isinstance(roots.get(k), dict):
+                src[k] += roots[k].get("children", [])
+    return src
+
+
+async def cdp_eval_in_tab(port: int, url: str, expression: str, ready: str):
+    import aiohttp
+
+    async with aiohttp.ClientSession() as s:
+        async with s.get(f"http://127.0.0.1:{port}/json/version") as r:
+            ws_url = (await r.json(content_type=None))["webSocketDebuggerUrl"]
+        async with s.ws_connect(ws_url, max_msg_size=0) as ws:
+            seq = 0
+
+            async def call(method: str, params: dict | None = None, session: str | None = None) -> dict:
+                nonlocal seq
+                seq += 1
+                msg: dict = {"id": seq, "method": method, "params": params or {}}
+                if session:
+                    msg["sessionId"] = session
+                await ws.send_str(json.dumps(msg))
+                async for m in ws:
+                    d = json.loads(m.data)
+                    if d.get("id") == seq:
+                        if "error" in d:
+                            raise RuntimeError(f"{method}: {d['error'].get('message')}")
+                        return d["result"]
+                raise RuntimeError("CDP connection closed")
+
+            tid = (await call("Target.createTarget", {"url": url, "background": True}))["targetId"]
+            try:
+                sid = (await call("Target.attachToTarget", {"targetId": tid, "flatten": True}))["sessionId"]
+                for _ in range(50):
+                    r = await call("Runtime.evaluate", {"expression": ready, "returnByValue": True}, sid)
+                    if r["result"].get("value"):
+                        break
+                    await asyncio.sleep(0.2)
+                r = await call("Runtime.evaluate", {"expression": expression, "awaitPromise": True, "returnByValue": True}, sid)
+                if "exceptionDetails" in r:
+                    raise RuntimeError(r["exceptionDetails"].get("exception", {}).get("description", "script failed"))
+                return r["result"].get("value")
+            finally:
+                await call("Target.closeTarget", {"targetId": tid})
+
+
 # ---------- CLI ----------
 def cli() -> None:
     import typer
@@ -377,14 +554,28 @@ def cli() -> None:
     @app.command("list")
     def list_cmd(as_json: bool = typer.Option(False, "--json", help="JSON output")) -> None:
         """Every project's browser: port, account, running or stopped."""
-        rows = [{"project": n, "port": p["port"], "running": port_up(int(p["port"])), "account": p.get("account", ""),
-                 "profile": str(profile_dir(n))} for n, p in registry().items()]
+        rows = []
+        for n, p in registry().items():
+            running = port_up(int(p["port"]))
+            got = window_desktops(project_pids(n)) if running else None
+            rows.append({"project": n, "port": p["port"], "running": running, "account": p.get("account", ""),
+                         "profile": str(profile_dir(n)), "desktop": p.get("desktop"),
+                         "on_desktops": sorted(got[0]) if got else None})
         if as_json:
             typer.echo(json.dumps(rows, indent=2))
             return
-        typer.echo(f"{'project':<14} {'port':<6} {'status':<8} {'account':<28} cdp")
+
+        def where(r: dict) -> str:
+            on = ",".join(map(str, r["on_desktops"] or [])) or "-"
+            if r["desktop"] and r["on_desktops"] and int(r["desktop"]) not in r["on_desktops"]:
+                return f"{on} (belongs on {r['desktop']})"
+            return on if r["running"] else (f"({r['desktop']})" if r["desktop"] else "-")
+
+        mac = SYSTEM == "Darwin"
+        typer.echo(f"{'project':<14} {'port':<6} {'status':<8} {'account':<28} " + (f"{'desktop':<20} " if mac else "") + "cdp")
         for r in rows:
-            typer.echo(f"{r['project']:<14} {r['port']:<6} {'running' if r['running'] else 'stopped':<8} {r['account'] or '-':<28} agent-browser --cdp {r['port']}")
+            typer.echo(f"{r['project']:<14} {r['port']:<6} {'running' if r['running'] else 'stopped':<8} {r['account'] or '-':<28} "
+                       + (f"{where(r):<20} " if mac else "") + f"agent-browser --cdp {r['port']}")
 
     @app.command("start")
     def start_cmd(project: str) -> None:
@@ -416,6 +607,21 @@ def cli() -> None:
             typer.echo(f"no logo at {HOME / f'icons/logo-{project}.png'}: launcher gets the plain browser icon", err=True)
         ensure_launcher(project)
         typer.echo(f"{project}: profile {profile_dir(project)}, port {project_cfg(project)['port']}")
+        if from_profile and any(read_bookmarks(Path(from_profile)).values()):
+            typer.echo(f"bookmarks: once it's running, run `chrome-agents bookmarks {project} --from \"{from_profile}\"` "
+                       "(Chrome drops account bookmarks from a copied profile)")
+
+    @app.command("bookmarks")
+    def bookmarks_cmd(project: str, from_profile: Path = typer.Option(..., "--from", help="Chrome profile folder to import bookmarks from")) -> None:
+        """Import a profile's bookmarks (local and account) into a project's browser; skips ones already there."""
+        src = read_bookmarks(Path(from_profile).expanduser())
+        if not any(src.values()):
+            sys.exit(f"no readable Bookmarks or AccountBookmarks in {from_profile}: export them as HTML from "
+                     "chrome://bookmarks there, and import that file in the project's browser")
+        port = start(project, quiet=True)
+        res = asyncio.run(cdp_eval_in_tab(port, "chrome://bookmarks", f"{IMPORT_JS}({json.dumps(src)})",
+                                          "typeof chrome !== 'undefined' && !!(chrome.bookmarks && chrome.bookmarks.getTree)"))
+        typer.echo(f"{project}: {res.get('added', 0)} bookmarks added, {res.get('skipped', 0)} already there")
 
     @app.command("icon")
     def icon_cmd(project: str) -> None:
