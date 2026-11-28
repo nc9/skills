@@ -316,7 +316,18 @@ async def run_guard(front: int, back: int) -> None:
                 await asyncio.gather(up(), down())
         return client
 
-    app = web.Application()
+    # Chrome's own endpoint refuses foreign Host headers (DNS rebinding) and browser Origins (cross-site pages);
+    # the proxy talks to Chrome as a local client, so it must enforce both itself or any web page could drive
+    # the logged-in browser through it. CDP clients (agent-browser, Playwright, Puppeteer) send no Origin.
+    allowed_hosts = {f"127.0.0.1:{front}", f"localhost:{front}", f"[::1]:{front}"}
+
+    @web.middleware
+    async def local_only(request: web.Request, handler):
+        if request.headers.get("Host", "").lower() not in allowed_hosts or "Origin" in request.headers:
+            return web.Response(status=403, text="chrome-agents focus guard: local CDP clients only\n")
+        return await handler(request)
+
+    app = web.Application(middlewares=[local_only])
     app.router.add_get("/json{tail:.*}", json_route)
     app.router.add_get("/devtools/{tail:.*}", ws_route)
     runner = web.AppRunner(app, access_log=None)

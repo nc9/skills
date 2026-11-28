@@ -18,6 +18,6 @@ ab acme read                      # read the current page
 |---|---|
 | [SKILL.md](SKILL.md) | How agents use it: commands, rules, troubleshooting |
 | [references/setup.md](references/setup.md) | Install (symlink the script), the `projects.json` registry, adding or removing a project, per-platform details, browser switchers |
-| `scripts/chrome-agents` | The single management script (uv; Pillow + typer). Symlink it as `chrome-agents` and as `ab`. |
+| `scripts/chrome-agents` | The single management script (uv; aiohttp, Pillow, typer). Symlink it as `chrome-agents` and as `ab`. |
 
 **Requirements:** Google Chrome (or Chromium on Linux), agent-browser and uv.

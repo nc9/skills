@@ -1,6 +1,6 @@
 # chrome-agents setup
 
-**Needs:** Google Chrome (or Chromium on Linux), [agent-browser](https://www.npmjs.com/package/agent-browser) (`npm i -g agent-browser`) and [uv](https://docs.astral.sh/uv/). The management script is a uv script, and its dependencies (Pillow, typer) install on first run.
+**Needs:** Google Chrome (or Chromium on Linux), [agent-browser](https://www.npmjs.com/package/agent-browser) (`npm i -g agent-browser`) and [uv](https://docs.astral.sh/uv/). The management script is a uv script, and its dependencies (aiohttp, Pillow, typer) install on first run.
 
 ## Install (symlink the script)
 
