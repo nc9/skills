@@ -54,6 +54,8 @@ Windows (PowerShell): `uv run "<skill dir>\scripts\chrome-agents" list`, and `..
 
 ## How it works, per platform
 
+**Focus guard (all platforms):** Chrome listens on an internal port (project port + 10000). The project port is a small CDP proxy, run by `chrome-agents guard`, which `start` launches in the background. It forwards everything except the two calls that raise the window and steal keyboard focus (`Page.bringToFront`, `Target.activateTarget`), which get an empty success, and it forces `Target.createTarget` into the background. So any agent, through any CDP client, can switch and open tabs without interrupting the user. A Chrome that was started without the guard must be quit once so `start` can relaunch it behind the guard.
+
 **All platforms:** Chrome 136+ refuses `--remote-debugging-port` on its default profile folder. A dedicated `--user-data-dir` serves CDP with no prompt, so agents can work unattended. One instance per project also keeps logins apart: profile windows inside one Chrome process share a CDP endpoint, so an agent would see every account.
 
 | | Badge in the task switcher | Launch | Updates |

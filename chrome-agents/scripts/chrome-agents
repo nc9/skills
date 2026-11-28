@@ -2,6 +2,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
+#     "aiohttp",
 #     "pillow",
 #     "typer",
 # ]
@@ -18,6 +19,7 @@ Symlink this script as `chrome-agents` (management) and as `ab` (agent-browser p
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import platform
@@ -175,7 +177,7 @@ def ensure_launcher(name: str) -> None:
         apps = Path.home() / ".local/share/applications"
         apps.mkdir(parents=True, exist_ok=True)
         wm = f"chrome-agents-{name}"
-        exec_line = " ".join(launch_args(name, cfg["port"]) + [f"--class={wm}"])
+        exec_line = " ".join(launch_args(name, backend_port(int(cfg["port"]))) + [f"--class={wm}"])
         (apps / f"{wm}.desktop").write_text(
             "[Desktop Entry]\nType=Application\n"
             f"Name=Chrome ({name})\nExec={exec_line}\nIcon={icon if icon.exists() else 'google-chrome'}\n"
@@ -184,7 +186,7 @@ def ensure_launcher(name: str) -> None:
         ico = icon.with_suffix(".ico")
         lnk = Path(os.environ.get("APPDATA", "")) / f"Microsoft/Windows/Start Menu/Programs/Chrome ({name}).lnk"
         cfg = project_cfg(name)
-        args = " ".join(f'"{a}"' for a in launch_args(name, cfg["port"])[1:])
+        args = " ".join(f'"{a}"' for a in launch_args(name, backend_port(int(cfg["port"])))[1:])
         ps = (f'$s=(New-Object -ComObject WScript.Shell).CreateShortcut("{lnk}");$s.TargetPath="{chrome_binary()}";'
               f'$s.Arguments=\'{args}\';' + (f'$s.IconLocation="{ico}";' if ico.exists() else "") + "$s.Save()")
         subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
@@ -208,28 +210,138 @@ def running_pid(name: str) -> bool:
 def start(name: str, quiet: bool = False) -> int:
     cfg = project_cfg(name)
     port = int(cfg["port"])
+    back = backend_port(port)
     ensure_launcher(name)
-    if port_up(port):
+    if port_up(port) and guard_running(name):
         if not quiet:
-            print(f"{name} chrome already up on {port}")
+            print(f"{name} chrome already up on {port} (focus guard on)")
         return port
-    (profile_dir(name) / "Default").mkdir(parents=True, exist_ok=True)
-    if SYSTEM == "Darwin":
-        # open -g: launch in the background so the agent's browser never steals focus.
-        subprocess.run(["open", "-gna", str(mac_app(name)), "--args", *launch_args(name, port)[1:]], check=True)
-    elif SYSTEM == "Windows":
-        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        subprocess.Popen(launch_args(name, port), creationflags=flags, close_fds=True)
+    if not port_up(back):
+        if port_up(port) and not guard_running(name):
+            sys.exit(f"{name}: a Chrome without the focus guard is on {port}; quit it once so it relaunches behind the guard")
+        (profile_dir(name) / "Default").mkdir(parents=True, exist_ok=True)
+        args = launch_args(name, back)
+        if SYSTEM == "Darwin":
+            # open -g: launch in the background so the agent's browser never steals focus.
+            subprocess.run(["open", "-gna", str(mac_app(name)), "--args", *args[1:]], check=True)
+        elif SYSTEM == "Windows":
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess.Popen(args, creationflags=flags, close_fds=True)
+        else:
+            subprocess.Popen(args + [f"--class=chrome-agents-{name}"], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(30):
+            if port_up(back):
+                break
+            time.sleep(1)
+        else:
+            sys.exit(f"{name} chrome did not open CDP on {back} within 30 s")
+    ensure_guard(name, port)
+    if not quiet:
+        print(f"{name} chrome up on {port} (focus guard on; Chrome itself on {back})")
+    return port
+
+
+# ---------- focus guard (CDP proxy) ----------
+# Chrome listens on an internal port (project port + 10000). The project port is a small proxy that forwards CDP
+# but drops the calls that raise the window and steal keyboard focus from the user (Page.bringToFront,
+# Target.activateTarget: answered with an empty success), and opens new tabs in the background. Every agent that
+# connects through the project port gets this, whatever client it uses.
+BLOCKED = {"Page.bringToFront", "Target.activateTarget"}
+
+
+def backend_port(port: int) -> int:
+    return port + 10000
+
+
+def guard_pidfile(name: str) -> Path:
+    return HOME / f"{name}/.focus-guard.pid"
+
+
+def guard_running(name: str) -> bool:
+    try:
+        pid = int(guard_pidfile(name).read_text())
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+async def run_guard(front: int, back: int) -> None:
+    import aiohttp
+    from aiohttp import web
+
+    async def json_route(request: web.Request) -> web.Response:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(f"http://127.0.0.1:{back}{request.path_qs}") as r:
+                body = (await r.text()).replace(f"127.0.0.1:{back}", f"127.0.0.1:{front}").replace(f"localhost:{back}", f"127.0.0.1:{front}")
+                return web.Response(text=body, status=r.status, content_type=r.content_type)
+
+    async def ws_route(request: web.Request) -> web.WebSocketResponse:
+        client = web.WebSocketResponse(max_msg_size=0, autoping=True)
+        await client.prepare(request)
+        async with aiohttp.ClientSession() as s:
+            async with s.ws_connect(f"ws://127.0.0.1:{back}{request.path_qs}", max_msg_size=0) as chrome:
+                async def up() -> None:
+                    async for msg in client:
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            break
+                        try:
+                            data = json.loads(msg.data)
+                        except ValueError:
+                            await chrome.send_str(msg.data)
+                            continue
+                        method = data.get("method")
+                        if method in BLOCKED and "id" in data:
+                            reply = {"id": data["id"], "result": {}}
+                            if "sessionId" in data:
+                                reply["sessionId"] = data["sessionId"]
+                            await client.send_str(json.dumps(reply))
+                            continue
+                        if method == "Target.createTarget":
+                            data.setdefault("params", {})["background"] = True
+                        await chrome.send_str(json.dumps(data))
+                    await chrome.close()
+
+                async def down() -> None:
+                    async for msg in chrome:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            await client.send_str(msg.data)
+                        elif msg.type == aiohttp.WSMsgType.BINARY:
+                            await client.send_bytes(msg.data)
+                        else:
+                            break
+                    await client.close()
+
+                await asyncio.gather(up(), down())
+        return client
+
+    app = web.Application()
+    app.router.add_get("/json{tail:.*}", json_route)
+    app.router.add_get("/devtools/{tail:.*}", ws_route)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", front).start()
+    while True:
+        await asyncio.sleep(3600)
+
+
+def ensure_guard(name: str, front: int) -> None:
+    if guard_running(name) and port_up(front):
+        return
+    script = str(Path(__file__).resolve())
+    kw: dict = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "stdin": subprocess.DEVNULL}
+    if SYSTEM == "Windows":
+        kw["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
-        subprocess.Popen(launch_args(name, port) + [f"--class=chrome-agents-{name}"], start_new_session=True,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        kw["start_new_session"] = True
+    cmd = [shutil.which("uv") or "uv", "run", "--quiet", "--script", script, "guard", name]
+    subprocess.Popen(cmd, **kw)
     for _ in range(30):
-        if port_up(port):
-            if not quiet:
-                print(f"{name} chrome up on {port}")
-            return port
-        time.sleep(1)
-    sys.exit(f"{name} chrome did not open CDP on {port} within 30 s")
+        if port_up(front):
+            return
+        time.sleep(0.5)
+    sys.exit(f"{name}: focus guard did not come up on {front}")
 
 
 # ---------- ab mode ----------
@@ -314,6 +426,14 @@ def cli() -> None:
             sys.exit(f"no Chrome Local State under {root}")
         for folder, info in sorted(cache.items()):
             typer.echo(f"{root / folder}\t{info.get('name', '')}\t{info.get('user_name', '')}")
+
+    @app.command("guard", hidden=True)
+    def guard_cmd(project: str) -> None:
+        """(internal) Run the focus-guard proxy in the foreground."""
+        port = int(project_cfg(project)["port"])
+        guard_pidfile(project).parent.mkdir(parents=True, exist_ok=True)
+        guard_pidfile(project).write_text(str(os.getpid()))
+        asyncio.run(run_guard(port, backend_port(port)))
 
     app()
 
