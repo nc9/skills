@@ -127,6 +127,7 @@ npx skills add https://github.com/nc9/skills/tree/main/generate-image
 | [app-ui](./app-ui/) | Keyboard-first Linear/Attio-style app shells, records, threads, dashboards and cards | None (local) |
 | [ci-economy](./ci-economy/) | Fast, diff-scoped CI and merge-queue pipelines with step budgets, test pruning and nightly lanes | None (local) |
 | [agent-browser](./agent-browser/) | Browser control via the agent-browser CLI — attach to an existing Chrome over CDP | None (local) |
+| [chrome-agents](./chrome-agents/) | One Chrome per project shared with your agents: own profile, fixed CDP port for agent-browser, badged launcher | None (local) |
 
 ## Configuration
 

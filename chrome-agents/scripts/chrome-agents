@@ -1,0 +1,327 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#     "pillow",
+#     "typer",
+# ]
+# ///
+"""chrome-agents: one dedicated Chrome per project, shared by you and your coding agents.
+
+Each project gets its own user-data-dir (its own logins), a fixed CDP port on 127.0.0.1 that agents attach to with
+agent-browser (no extension, no approval prompt: Chrome 136+ only gates remote debugging on its DEFAULT profile
+folder), and a project-badged launcher so the OS task switcher tells the browsers apart.
+
+Symlink this script as `chrome-agents` (management) and as `ab` (agent-browser pinned to a project):
+    ab <project> tab list        ==  agent-browser --cdp <port> tab list   (starts the browser first if needed)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+SYSTEM = platform.system()  # Darwin | Linux | Windows
+HOME = Path(os.environ.get("CHROME_AGENTS_HOME", Path.home() / "ChromeAgents")).expanduser()
+REG = HOME / "projects.json"
+MAC_CHROME = Path("/Applications/Google Chrome.app")
+CACHE_EXCLUDES = ["Cache", "Code Cache", "GPUCache", "Temp", "DawnGraphiteCache", "DawnWebGPUCache", "ShaderCache"]
+
+
+# ---------- registry ----------
+def registry() -> dict:
+    if not REG.exists():
+        sys.exit(f"no registry at {REG}: create it (see references/setup.md)")
+    return json.loads(REG.read_text())["projects"]
+
+
+def project_cfg(name: str) -> dict:
+    reg = registry()
+    if name not in reg:
+        sys.exit(f"unknown project {name!r} (known: {', '.join(reg)})")
+    return reg[name]
+
+
+def profile_dir(name: str) -> Path:
+    return HOME / name
+
+
+def port_up(port: int) -> bool:
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1).read()
+        return True
+    except Exception:
+        return False
+
+
+# ---------- chrome discovery ----------
+def chrome_binary() -> str:
+    if env := os.environ.get("CHROME_AGENTS_CHROME"):
+        return env
+    if SYSTEM == "Darwin":
+        return str(MAC_CHROME / "Contents/MacOS/Google Chrome")
+    if SYSTEM == "Windows":
+        for base in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), os.environ.get("LOCALAPPDATA")):
+            if base and (p := Path(base) / "Google/Chrome/Application/chrome.exe").exists():
+                return str(p)
+        sys.exit("chrome.exe not found; set CHROME_AGENTS_CHROME")
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        if p := shutil.which(name):
+            return p
+    sys.exit("Chrome/Chromium not found on PATH; set CHROME_AGENTS_CHROME")
+
+
+def main_chrome_profiles_root() -> Path:
+    if SYSTEM == "Darwin":
+        return Path.home() / "Library/Application Support/Google/Chrome"
+    if SYSTEM == "Windows":
+        return Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/User Data"
+    return Path.home() / ".config/google-chrome"
+
+
+# ---------- badged icon ----------
+def chrome_base_icon() -> Path | None:
+    out = HOME / "icons/chrome.png"
+    if out.exists():
+        return out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if SYSTEM == "Darwin":
+        script = f'''use framework "AppKit"
+set img to (current application's NSWorkspace's sharedWorkspace()'s iconForFile:"{MAC_CHROME}")
+img's setSize:{{1024, 1024}}
+set rep to current application's NSBitmapImageRep's alloc()'s initWithBitmapDataPlanes:(missing value) pixelsWide:1024 pixelsHigh:1024 bitsPerSample:8 samplesPerPixel:4 hasAlpha:true isPlanar:false colorSpaceName:(current application's NSDeviceRGBColorSpace) bytesPerRow:0 bitsPerPixel:0
+current application's NSGraphicsContext's saveGraphicsState()
+current application's NSGraphicsContext's setCurrentContext:(current application's NSGraphicsContext's graphicsContextWithBitmapImageRep:rep)
+img's drawInRect:{{{{0, 0}}, {{1024, 1024}}}} fromRect:{{{{0, 0}}, {{0, 0}}}} operation:(current application's NSCompositingOperationSourceOver) fraction:1.0
+current application's NSGraphicsContext's restoreGraphicsState()
+(rep's representationUsingType:(current application's NSBitmapImageFileTypePNG) |properties|:(missing value))'s writeToFile:"{out}" atomically:true'''
+        subprocess.run(["osascript", "-l", "AppleScript", "-e", script], capture_output=True)
+    elif SYSTEM == "Linux":
+        for cand in ("/usr/share/icons/hicolor/256x256/apps/google-chrome.png", "/opt/google/chrome/product_logo_256.png",
+                     "/usr/share/icons/hicolor/256x256/apps/chromium.png"):
+            if Path(cand).exists():
+                shutil.copy(cand, out)
+                break
+    return out if out.exists() else None
+
+
+def build_icon(name: str) -> Path | None:
+    from PIL import Image, ImageDraw, ImageFilter
+
+    logo = HOME / f"icons/logo-{name}.png"
+    if not logo.exists():
+        return None
+    size, out = 1024, HOME / f"icons/icon-{name}.png"
+    base_p = chrome_base_icon()
+    img = Image.open(base_p).convert("RGBA").resize((size, size), Image.LANCZOS) if base_p else Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    tile = int(size * (0.5 if base_p else 0.9))
+    pad, radius = int(tile * 0.10), int(tile * 0.22)
+    x0 = y0 = size - tile - int(size * (0.02 if base_p else 0.05))
+    shadow = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle([x0 + 8, y0 + 14, x0 + tile + 8, y0 + tile + 14], radius, fill=(0, 0, 0, 110))
+    img = Image.alpha_composite(img, shadow.filter(ImageFilter.GaussianBlur(18)))
+    card = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    ImageDraw.Draw(card).rounded_rectangle([x0, y0, x0 + tile, y0 + tile], radius, fill=(255, 255, 255, 255), outline=(225, 225, 225, 255), width=4)
+    img = Image.alpha_composite(img, card)
+    mark = Image.open(logo).convert("RGBA")
+    mark.thumbnail((tile - 2 * pad, tile - 2 * pad), Image.LANCZOS)
+    img.alpha_composite(mark, (x0 + (tile - mark.width) // 2, y0 + (tile - mark.height) // 2))
+    img.save(out)
+    if SYSTEM == "Windows":
+        img.save(out.with_suffix(".ico"), sizes=[(256, 256), (64, 64), (32, 32), (16, 16)])
+    return out
+
+
+# ---------- per-OS launcher (the badge) ----------
+def mac_app(name: str) -> Path:
+    return HOME / f"apps/Chrome {name}.app"
+
+
+def mac_set_icon(target: Path, icon: Path) -> None:
+    script = (f'use framework "AppKit"\nset img to current application\'s NSImage\'s alloc()\'s initWithContentsOfFile:"{icon}"\n'
+              f'current application\'s NSWorkspace\'s sharedWorkspace()\'s setIcon:img forFile:"{target}" options:0')
+    subprocess.run(["osascript", "-l", "AppleScript", "-e", script], capture_output=True)
+
+
+def mac_version(app: Path) -> str:
+    r = subprocess.run(["defaults", "read", str(app / "Contents/Info"), "CFBundleShortVersionString"], capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def ensure_launcher(name: str) -> None:
+    """macOS: an APFS clone of Chrome.app with a Finder custom icon (a symlinked bundle launches as the real Chrome,
+    so it can't carry a badge). Re-cloned when /Applications Chrome updated and the copy isn't running.
+    Linux: a .desktop launcher with the badged icon and its own WM class. Windows: a Start-menu shortcut with the icon."""
+    icon = HOME / f"icons/icon-{name}.png"
+    if SYSTEM == "Darwin":
+        app = mac_app(name)
+        if app.exists() and mac_version(app) != mac_version(MAC_CHROME) and not running_pid(name):
+            print(f"{name}: Chrome copy {mac_version(app)} -> {mac_version(MAC_CHROME)}, re-cloning", file=sys.stderr)
+            shutil.rmtree(app)
+        if not app.exists():
+            app.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["cp", "-c", "-R", str(MAC_CHROME), str(app)], check=True)
+            if icon.exists():
+                mac_set_icon(app, icon)
+    elif SYSTEM == "Linux":
+        cfg = project_cfg(name)
+        apps = Path.home() / ".local/share/applications"
+        apps.mkdir(parents=True, exist_ok=True)
+        wm = f"chrome-agents-{name}"
+        exec_line = " ".join(launch_args(name, cfg["port"]) + [f"--class={wm}"])
+        (apps / f"{wm}.desktop").write_text(
+            "[Desktop Entry]\nType=Application\n"
+            f"Name=Chrome ({name})\nExec={exec_line}\nIcon={icon if icon.exists() else 'google-chrome'}\n"
+            f"StartupWMClass={wm}\nTerminal=false\nCategories=Network;WebBrowser;\n")
+    elif SYSTEM == "Windows":
+        ico = icon.with_suffix(".ico")
+        lnk = Path(os.environ.get("APPDATA", "")) / f"Microsoft/Windows/Start Menu/Programs/Chrome ({name}).lnk"
+        cfg = project_cfg(name)
+        args = " ".join(f'"{a}"' for a in launch_args(name, cfg["port"])[1:])
+        ps = (f'$s=(New-Object -ComObject WScript.Shell).CreateShortcut("{lnk}");$s.TargetPath="{chrome_binary()}";'
+              f'$s.Arguments=\'{args}\';' + (f'$s.IconLocation="{ico}";' if ico.exists() else "") + "$s.Save()")
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True)
+
+
+def launch_args(name: str, port: int) -> list[str]:
+    return [chrome_binary(), f"--user-data-dir={profile_dir(name)}", "--profile-directory=Default",
+            f"--remote-debugging-port={port}", "--remote-debugging-address=127.0.0.1",
+            "--no-first-run", "--no-default-browser-check"]
+
+
+def running_pid(name: str) -> bool:
+    needle = f"--user-data-dir={profile_dir(name)}"
+    if SYSTEM == "Windows":
+        r = subprocess.run(["wmic", "process", "where", "name='chrome.exe'", "get", "CommandLine"], capture_output=True, text=True)
+        return needle in r.stdout
+    r = subprocess.run(["pgrep", "-f", needle], capture_output=True, text=True)
+    return bool(r.stdout.strip())
+
+
+def start(name: str, quiet: bool = False) -> int:
+    cfg = project_cfg(name)
+    port = int(cfg["port"])
+    ensure_launcher(name)
+    if port_up(port):
+        if not quiet:
+            print(f"{name} chrome already up on {port}")
+        return port
+    (profile_dir(name) / "Default").mkdir(parents=True, exist_ok=True)
+    if SYSTEM == "Darwin":
+        # open -g: launch in the background so the agent's browser never steals focus.
+        subprocess.run(["open", "-gna", str(mac_app(name)), "--args", *launch_args(name, port)[1:]], check=True)
+    elif SYSTEM == "Windows":
+        flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        subprocess.Popen(launch_args(name, port), creationflags=flags, close_fds=True)
+    else:
+        subprocess.Popen(launch_args(name, port) + [f"--class=chrome-agents-{name}"], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(30):
+        if port_up(port):
+            if not quiet:
+                print(f"{name} chrome up on {port}")
+            return port
+        time.sleep(1)
+    sys.exit(f"{name} chrome did not open CDP on {port} within 30 s")
+
+
+# ---------- ab mode ----------
+def ab(argv: list[str]) -> None:
+    if not argv:
+        sys.exit("usage: ab <project> <agent-browser args...>")
+    name, rest = argv[0], argv[1:]
+    port = start(name, quiet=True)
+    os.environ.setdefault("AGENT_BROWSER_SESSION", f"{name}-agent")
+    agent_browser = shutil.which("agent-browser") or sys.exit("agent-browser not found (npm i -g agent-browser)")
+    if SYSTEM == "Windows":
+        sys.exit(subprocess.call([agent_browser, "--cdp", str(port), *rest]))
+    os.execv(agent_browser, [agent_browser, "--cdp", str(port), *rest])
+
+
+# ---------- CLI ----------
+def cli() -> None:
+    import typer
+
+    app = typer.Typer(add_completion=False, help=__doc__)
+
+    @app.command("list")
+    def list_cmd(as_json: bool = typer.Option(False, "--json", help="JSON output")) -> None:
+        """Every project's browser: port, account, running or stopped."""
+        rows = [{"project": n, "port": p["port"], "running": port_up(int(p["port"])), "account": p.get("account", ""),
+                 "profile": str(profile_dir(n))} for n, p in registry().items()]
+        if as_json:
+            typer.echo(json.dumps(rows, indent=2))
+            return
+        typer.echo(f"{'project':<14} {'port':<6} {'status':<8} {'account':<28} cdp")
+        for r in rows:
+            typer.echo(f"{r['project']:<14} {r['port']:<6} {'running' if r['running'] else 'stopped':<8} {r['account'] or '-':<28} agent-browser --cdp {r['port']}")
+
+    @app.command("start")
+    def start_cmd(project: str) -> None:
+        """Start a project's browser in the background if its port is down."""
+        start(project)
+
+    @app.command("port")
+    def port_cmd(project: str) -> None:
+        """Print a project's CDP port."""
+        typer.echo(project_cfg(project)["port"])
+
+    @app.command("setup")
+    def setup_cmd(project: str, from_profile: Path = typer.Option(None, "--from", help="Existing Chrome profile folder to copy (bookmarks, settings, extensions)")) -> None:
+        """Create a project's profile, badged icon and launcher. Logins never carry over from a copied profile."""
+        project_cfg(project)
+        dest = profile_dir(project) / "Default"
+        dest.mkdir(parents=True, exist_ok=True)
+        if from_profile:
+            def ignore(d: str, names: list[str]) -> set[str]:
+                skip = set(CACHE_EXCLUDES) | {"LOCK", "SingletonLock", "SingletonSocket", "SingletonCookie"}
+                if Path(d).name == "Service Worker":
+                    skip |= {"CacheStorage", "ScriptCache"}
+                return {n for n in names if n in skip}
+            try:
+                shutil.copytree(from_profile, dest, dirs_exist_ok=True, ignore=ignore, ignore_dangling_symlinks=True)
+            except shutil.Error as e:  # files changing in an open profile: harmless
+                typer.echo(f"copied with {len(e.args[0])} skipped files (profile was in use)", err=True)
+        if build_icon(project) is None:
+            typer.echo(f"no logo at {HOME / f'icons/logo-{project}.png'}: launcher gets the plain browser icon", err=True)
+        ensure_launcher(project)
+        typer.echo(f"{project}: profile {profile_dir(project)}, port {project_cfg(project)['port']}")
+
+    @app.command("icon")
+    def icon_cmd(project: str) -> None:
+        """Rebuild a project's badged icon from icons/logo-<project>.png and re-apply it."""
+        out = build_icon(project) or sys.exit(f"put a square logo at {HOME / f'icons/logo-{project}.png'}")
+        if SYSTEM == "Darwin" and mac_app(project).exists():
+            mac_set_icon(mac_app(project), out)
+        else:
+            ensure_launcher(project)
+        typer.echo(str(out))
+
+    @app.command("profiles")
+    def profiles_cmd() -> None:
+        """List the main Chrome's profile folders (to pick a --from source for setup)."""
+        root = main_chrome_profiles_root()
+        try:
+            cache = json.loads((root / "Local State").read_text())["profile"]["info_cache"]
+        except Exception:
+            sys.exit(f"no Chrome Local State under {root}")
+        for folder, info in sorted(cache.items()):
+            typer.echo(f"{root / folder}\t{info.get('name', '')}\t{info.get('user_name', '')}")
+
+    app()
+
+
+if __name__ == "__main__":
+    if Path(sys.argv[0]).name in ("ab", "ab.exe"):
+        ab(sys.argv[1:])
+    elif len(sys.argv) > 1 and sys.argv[1] == "ab":
+        ab(sys.argv[2:])
+    else:
+        cli()
