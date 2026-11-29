@@ -18,7 +18,9 @@ Install or update: `bun add -g agent-browser@latest` (check with `agent-browser 
 
 ## Attaching to an existing Chrome
 
-Prefer attaching over launching a fresh browser when the user has a session open.
+**If the user runs per-project Chromes ([chrome-agents](../chrome-agents/SKILL.md)), use those.** Run `chrome-agents list`, then `ab <project> ...` (that's `agent-browser --cdp <project port>`). Their ports are a focus guard, so tabs never jump over the user's work, and each one holds only that project's logins. Attach to the user's main Chrome only when they ask.
+
+Otherwise, prefer attaching over launching a fresh browser when the user has a session open.
 
 ```bash
 agent-browser --cdp 9222 tab list       # Chrome started with --remote-debugging-port=9222

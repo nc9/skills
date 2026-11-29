@@ -48,5 +48,6 @@ Run `agent-browser skills get core` for the full agent-browser command set (refs
 | Extensions disabled ("corrupted") after setup | Expected in a copied profile. The user clicks **Repair** in `chrome://extensions`. |
 | Logged out after setup | Logins never carry over from a copied profile. The user signs in once. |
 | Bookmarks missing after setup | They were account bookmarks (signed-in Chrome). Run `chrome-agents bookmarks <project> --from "<source profile folder>"`; it skips existing ones. |
+| The user wants to open a project browser themselves | macOS: the `Chrome (<project>)` apps in `~/Applications/Chrome Agents` (Spotlight, Raycast). Browser pickers such as Velja list each one as a browser. If they're missing, run `chrome-agents launchers`. |
 | `list` says `belongs on N` | The browser opened on the wrong macOS desktop (a fresh launch lands on the current one). Tell the user to drag it to desktop N once. Never quit or relaunch it to fix this. |
 | The browser is behind on version | On macOS, a running copy updates on its next launch. Ask the user before restarting it. |

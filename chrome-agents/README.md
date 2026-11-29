@@ -5,6 +5,9 @@ One dedicated Chrome per project, shared by you and your coding agents.
 - **Separate logins:** each project has its own profile.
 - **A fixed CDP port:** agents drive it with [agent-browser](https://www.npmjs.com/package/agent-browser), with no browser extension and no approval prompt.
 - **A badged launcher:** the project's logo is overlaid on the Chrome icon, so the task switcher tells the browsers apart.
+- **No focus stealing:** agents connect through a focus guard on the project port, so tabs open in the background and windows never jump over your work.
+- **Launch without the CLI (macOS):** `Chrome (<project>)` apps in `~/Applications` show up in Spotlight and Raycast. Browser pickers like Velja list each project as its own browser.
+- **Desktop aware (macOS):** `chrome-agents list` shows which desktop each browser is on against the one you set for it.
 
 You sign in once; your agent reuses the session. Works on macOS, Linux and Windows.
 
