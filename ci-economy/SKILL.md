@@ -165,6 +165,49 @@ Test runners that boot a database in-process, one per test file, use roughly 700
 - Kill any test process that runs over 2 minutes, then narrow the paths.
 - In CI, size the worker count to memory, not to cores.
 
+## Field lessons
+
+Two monorepos moved to this shape on a hosted CI that runs each job in its own fresh sandbox. These held in both.
+
+**Queue time, not test time.**
+- Measure queued and running separately, per job. Before the change, a typical run was 42 min queued for 7 min running.
+- If your CI provider creates sandboxes serially, or caps them per instance, every job pays that wait. A long `needs` chain multiplies it: 5 jobs in a chain meant about 35 min of setup.
+- Ask the provider for parallel creates, a warm pool, and one sandbox per run or per job chain.
+- Light runs need a reserved slot or small runners, or they queue behind full runs.
+
+**Don't port the old pipeline 1:1.**
+- Per-job sandboxes repay boot, install and database setup for every job. A straight port of an Actions pipeline ran slower than Actions did.
+- Fold small checks (classify, changelog guard, script syntax, data freshness, dependency audit) into one preflight job, and keep the `needs` depth at 2.
+- Drop aggregator jobs that only read other jobs' results; on per-job sandboxes they cost a full create.
+
+**Diff base.**
+- Diff against the last deployed sha (read it from the app's health endpoint; if it isn't an ancestor, run the full suite), or require every commit in the range to be green before deploying.
+- A parent-commit diff lets a red commit ride along inside a later green run, which auto-deploy then ships.
+- With per-commit runs, "head is green" doesn't mean "range is green". The merge queue's stacked run fixes this.
+
+**Guard and contract tests follow their inputs.** Tests that check generated declarations, grants or migrations must run when their inputs change (a SQL grants file, an import closure), not only when their own file changes. Map them explicitly in the classifier.
+
+**Flakes under shared load.**
+- Raise the per-test default timeout to 30 s in one place (a preload or test config every entry point loads). Tests that assert short timing keep their own explicit timeout.
+- Use injected clocks and fixed "now" values. A run crossing UTC midnight broke a day-count test, and a dated exemption expiring at midnight turned every run red.
+- Replace wall-time perf assertions and real-time counts with operation counts or fake timers.
+- Provider reruns are capped per job per commit. Fix the class of flake, not one test at a time.
+
+**GitHub merge queue specifics.**
+- Queue entry is gated on the PR's own required checks. Keep `pull_request` as a trigger, but give every job `if: github.event_name == 'merge_group'`: a skipped job satisfies a required check, and costs no sandbox.
+- Give each merge-group ref its own concurrency group, with no cancellation. Cancelling an earlier group's run reports its checks as failed and dequeues that PR.
+- If auto-merge is disabled, enqueue through the API (`enqueuePullRequest`) rather than the CLI's merge command.
+- Workflows that look for a `push`-event run at a sha (release gates) need updating, because main no longer gets push runs.
+
+**Infrastructure.**
+- Preflight the sandbox image for every tool the workflow calls (`make`, `pwsh`, `jq`). A missing tool shows up as a red run, not a setup error.
+- Shard heavy suites by recorded durations, not file counts.
+- Prune by wall-time ranking first: in one repo the 10 slowest files were half the suite time.
+
+**Deploys.**
+- Install with a frozen lockfile in the deploy checkout, fail on any build error (don't grep the output), and verify that the deployed health endpoint reports the expected sha.
+- Deploy only a green stack, or a green release tag.
+
 ## Checklist
 
 - [ ] Baseline table exists: per-step median and p95, minutes per run, cost per merged PR
@@ -180,4 +223,7 @@ Test runners that boot a database in-process, one per test file, use roughly 700
 - [ ] Deploy jobs have their own concurrency group with no cancel-in-progress
 - [ ] Slow suites moved to nightly; nightly files issues
 - [ ] Low-value tests pruned; before and after minutes reported
+- [ ] Queued and running time measured separately per job; `needs` depth 2 or less; small checks folded into one preflight job
+- [ ] Diff base is the last deployed sha (or the range is verified green) before any auto-deploy
+- [ ] Per-test default timeout 30 s, injected clocks, no wall-time assertions
 - [ ] Continuous delivery enabled only after all of the above
