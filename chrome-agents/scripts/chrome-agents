@@ -23,6 +23,7 @@ import asyncio
 import json
 import os
 import platform
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -152,6 +153,38 @@ def mac_set_icon(target: Path, icon: Path) -> None:
     subprocess.run(["osascript", "-l", "AppleScript", "-e", script], capture_output=True)
 
 
+def mac_launcher_path(name: str) -> Path:
+    return Path.home() / f"Applications/Chrome Agents/Chrome ({name}).app"
+
+
+def ensure_mac_launcher(name: str, force: bool = False) -> Path:
+    """A tiny app in ~/Applications (so Spotlight, Raycast and Alfred find it) that runs `start <project> --activate`.
+    The badged browser copy itself can't be clicked: launched without arguments, Chrome opens its default profile."""
+    app = mac_launcher_path(name)
+    if app.exists() and not force:
+        return app
+    stable = HOME / "bin/chrome-agents"
+    script = stable if stable.exists() else Path(__file__).resolve()
+    uv = shutil.which("uv") or "uv"
+    macos = app / "Contents/MacOS"
+    macos.mkdir(parents=True, exist_ok=True)
+    exe = macos / "launch"
+    exe.write_text(f'#!/bin/sh\nexec "{uv}" run --quiet --script "{script}" start "{name}" --activate '
+                   f'>>"{profile_dir(name)}/.launcher.log" 2>&1\n')
+    exe.chmod(0o755)
+    with open(app / "Contents/Info.plist", "wb") as f:
+        plistlib.dump({"CFBundleExecutable": "launch", "CFBundleIdentifier": f"dev.chrome-agents.launcher.{name}",
+                       "CFBundleName": f"Chrome ({name})", "CFBundleDisplayName": f"Chrome ({name})",
+                       "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "1.0",
+                       "LSUIElement": True}, f)
+    icon = HOME / f"icons/icon-{name}.png"
+    if icon.exists():
+        mac_set_icon(app, icon)
+    subprocess.run(["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+                    "-f", str(app)], capture_output=True)
+    return app
+
+
 def mac_version(app: Path) -> str:
     r = subprocess.run(["defaults", "read", str(app / "Contents/Info"), "CFBundleShortVersionString"], capture_output=True, text=True)
     return r.stdout.strip()
@@ -226,7 +259,7 @@ def project_pids(name: str) -> set[int]:
 # optional "desktop" in projects.json, and the user drags it once. Any failure here turns the feature off.
 def window_desktops(pids: set[int]) -> tuple[set[int], int | None] | None:
     """(desktop numbers holding these processes' normal windows, the user's current desktop), or None."""
-    if SYSTEM != "Darwin" or not pids:
+    if SYSTEM != "Darwin":
         return None
     try:
         import ctypes
@@ -274,7 +307,7 @@ def window_desktops(pids: set[int]) -> tuple[set[int], int | None] | None:
             if cur and current is None:
                 current = number.get(num(get(cur, "ManagedSpaceID")))
         found: set[int] = set()
-        for w in items(cg.CGWindowListCopyWindowInfo(0, 0)):
+        for w in (items(cg.CGWindowListCopyWindowInfo(0, 0)) if pids else []):
             if num(get(w, "kCGWindowOwnerPID")) not in pids or num(get(w, "kCGWindowLayer")) != 0:
                 continue
             wid = ctypes.c_int64(num(get(w, "kCGWindowNumber")))
@@ -298,7 +331,23 @@ def desktop_note(name: str) -> str | None:
             "Mission Control; it stays there while the browser runs.")
 
 
-def start(name: str, quiet: bool = False) -> int:
+def wait_for_desktop(name: str, want: int, timeout: int = 600) -> None:
+    """Block until the user is on desktop `want`: a launch puts the browser's windows on the current desktop."""
+    got = window_desktops(set())
+    if not got or got[1] is None or got[1] == want:
+        return
+    print(f"{name}: switch to desktop {want} and the browser opens there (waiting up to {timeout // 60} min)", file=sys.stderr)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        got = window_desktops(set())
+        if not got or got[1] == want:
+            time.sleep(0.5)  # let the switch animation finish
+            return
+        time.sleep(0.5)
+    sys.exit(f"{name}: still not on desktop {want} after {timeout // 60} min; not started")
+
+
+def start(name: str, quiet: bool = False, when_on_desktop: bool = False, activate: bool = False) -> int:
     cfg = project_cfg(name)
     port = int(cfg["port"])
     back = backend_port(port)
@@ -306,11 +355,15 @@ def start(name: str, quiet: bool = False) -> int:
     if port_up(port) and guard_running(name):
         if not quiet:
             print(f"{name} chrome already up on {port} (focus guard on)")
+        if activate:
+            activate_browser(name)
         return port
     if not port_up(back):
         if port_up(port) and not guard_running(name):
             sys.exit(f"{name}: a Chrome without the focus guard is on {port}; quit it once so it relaunches behind the guard")
         (profile_dir(name) / "Default").mkdir(parents=True, exist_ok=True)
+        if when_on_desktop and SYSTEM == "Darwin" and cfg.get("desktop"):
+            wait_for_desktop(name, int(cfg["desktop"]))
         args = launch_args(name, back)
         if SYSTEM == "Darwin":
             # open -g: launch in the background so the agent's browser never steals focus.
@@ -335,7 +388,15 @@ def start(name: str, quiet: bool = False) -> int:
     ensure_guard(name, port)
     if not quiet:
         print(f"{name} chrome up on {port} (focus guard on; Chrome itself on {back})")
+    if activate:
+        activate_browser(name)
     return port
+
+
+def activate_browser(name: str) -> None:
+    """Bring a project's browser to the front: only for a user's own launch (launcher apps), never for agents."""
+    if SYSTEM == "Darwin":
+        subprocess.run(["open", "-a", str(mac_app(name))], capture_output=True)
 
 
 # ---------- focus guard (CDP proxy) ----------
@@ -578,9 +639,19 @@ def cli() -> None:
                        + (f"{where(r):<20} " if mac else "") + f"agent-browser --cdp {r['port']}")
 
     @app.command("start")
-    def start_cmd(project: str) -> None:
+    def start_cmd(project: str,
+                  when_on_desktop: bool = typer.Option(False, "--when-on-desktop", help="macOS: wait until you switch to the project's desktop, then open it there"),
+                  activate: bool = typer.Option(False, "--activate", help="Bring the browser to the front (for the user's own launches, never agents)")) -> None:
         """Start a project's browser in the background if its port is down."""
-        start(project)
+        start(project, when_on_desktop=when_on_desktop, activate=activate)
+
+    @app.command("launchers")
+    def launchers_cmd() -> None:
+        """macOS: (re)create a clickable launcher per project in ~/Applications/Chrome Agents (Spotlight, Raycast, Alfred)."""
+        if SYSTEM != "Darwin":
+            sys.exit("launchers: macOS only (Linux and Windows get theirs from `setup`)")
+        for name in registry():
+            typer.echo(str(ensure_mac_launcher(name, force=True)))
 
     @app.command("port")
     def port_cmd(project: str) -> None:
@@ -606,6 +677,8 @@ def cli() -> None:
         if build_icon(project) is None:
             typer.echo(f"no logo at {HOME / f'icons/logo-{project}.png'}: launcher gets the plain browser icon", err=True)
         ensure_launcher(project)
+        if SYSTEM == "Darwin":
+            ensure_mac_launcher(project, force=True)
         typer.echo(f"{project}: profile {profile_dir(project)}, port {project_cfg(project)['port']}")
         if from_profile and any(read_bookmarks(Path(from_profile)).values()):
             typer.echo(f"bookmarks: once it's running, run `chrome-agents bookmarks {project} --from \"{from_profile}\"` "

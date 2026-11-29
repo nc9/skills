@@ -45,7 +45,7 @@ Windows (PowerShell): `uv run "<skill dir>\scripts\chrome-agents" list`, and `..
    - **Logins never carry over.**
    - **Account bookmarks don't come with the copy:** Chrome drops the bookmarks stored for a signed-in Chrome account. Once the browser runs, `chrome-agents bookmarks acme --from "<the same folder>"` re-creates them, plus any local ones missing, in a background tab. It skips bookmarks already there, so it's safe to re-run.
    - Copying a profile that's open may skip a few changing files, which is harmless.
-4. **Start it:** `chrome-agents start acme`. It opens in the background.
+4. **Start it:** `chrome-agents start acme`. It opens in the background. On macOS, `--when-on-desktop` waits until you switch to the project's desktop and opens it there.
 5. **First run, by the user:**
    - open the window;
    - click **Repair** on any disabled extensions (`chrome://extensions`);
@@ -54,6 +54,8 @@ Windows (PowerShell): `uv run "<skill dir>\scripts\chrome-agents" list`, and `..
 6. **Check:** `chrome-agents list` shows it `running`, and `ab acme tab list` lists its tabs.
 
 `chrome-agents icon <project>` rebuilds and re-applies the badge after a logo change.
+
+**Launch without the CLI (macOS):** `setup` also puts a badged `Chrome (<project>).app` in `~/Applications/Chrome Agents/`, so Spotlight, Raycast and Alfred find it. Clicking it starts the project's browser if needed and brings it to the front. `chrome-agents launchers` re-creates them all, e.g. after moving the script. Don't click the badged copy in `apps/` itself: launched without its arguments, Chrome opens its default profile.
 
 ## How it works, per platform
 
