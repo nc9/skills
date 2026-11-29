@@ -55,7 +55,12 @@ Windows (PowerShell): `uv run "<skill dir>\scripts\chrome-agents" list`, and `..
 
 `chrome-agents icon <project>` rebuilds and re-applies the badge after a logo change.
 
-**Launch without the CLI (macOS):** `setup` also puts a badged `Chrome (<project>).app` in `~/Applications/Chrome Agents/`, so Spotlight, Raycast and Alfred find it. Clicking it starts the project's browser if needed and brings it to the front. `chrome-agents launchers` re-creates them all, e.g. after moving the script. Don't click the badged copy in `apps/` itself: launched without its arguments, Chrome opens its default profile.
+**Launch without the CLI (macOS):** `setup` also puts a badged `Chrome (<project>).app` in `~/Applications/Chrome Agents/`.
+- **Clicking it** (Spotlight, Raycast, Alfred) starts the project's browser if needed and brings it to the front.
+- **Browser pickers:** it registers as an http/https browser with its own bundle id, so pickers (Velja, Choosy, the system's default-browser setting) list each project as a separate browser. A link sent to it opens in that project's Chrome.
+- **Why it's needed:** pickers can't tell the Chrome copies apart, because they share Chrome's bundle id and pickers only read profiles from Chrome's standard folder. Velja may need *More › Reset Access* to see `~/Applications`.
+- **Rebuild:** `chrome-agents launchers` re-creates them all, e.g. after moving the script.
+- **Don't click the badged copy in `apps/` itself:** launched without its arguments, Chrome opens its default profile.
 
 ## How it works, per platform
 

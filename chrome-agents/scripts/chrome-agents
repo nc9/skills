@@ -158,28 +158,56 @@ def mac_launcher_path(name: str) -> Path:
 
 
 def ensure_mac_launcher(name: str, force: bool = False) -> Path:
-    """A tiny app in ~/Applications (so Spotlight, Raycast and Alfred find it) that runs `start <project> --activate`.
-    The badged browser copy itself can't be clicked: launched without arguments, Chrome opens its default profile."""
+    """A small AppleScript app in ~/Applications with its own bundle id, the badged icon and an http/https handler.
+    - Spotlight, Raycast and Alfred find it; clicking it runs `start <project> --activate`.
+    - Browser pickers (Velja, Choosy, the default-browser setting) list it as a browser of its own: a link it receives
+      opens in that project's Chrome. The Chrome copies all share Chrome's bundle id, so pickers merge them into one.
+    - Never click the badged copy in apps/ itself: launched without arguments, Chrome opens its default profile."""
     app = mac_launcher_path(name)
     if app.exists() and not force:
         return app
     stable = HOME / "bin/chrome-agents"
     script = stable if stable.exists() else Path(__file__).resolve()
     uv = shutil.which("uv") or "uv"
-    macos = app / "Contents/MacOS"
-    macos.mkdir(parents=True, exist_ok=True)
-    exe = macos / "launch"
-    exe.write_text(f'#!/bin/sh\nexec "{uv}" run --quiet --script "{script}" start "{name}" --activate '
-                   f'>>"{profile_dir(name)}/.launcher.log" 2>&1\n')
-    exe.chmod(0o755)
-    with open(app / "Contents/Info.plist", "wb") as f:
-        plistlib.dump({"CFBundleExecutable": "launch", "CFBundleIdentifier": f"dev.chrome-agents.launcher.{name}",
-                       "CFBundleName": f"Chrome ({name})", "CFBundleDisplayName": f"Chrome ({name})",
-                       "CFBundlePackageType": "APPL", "CFBundleShortVersionString": "1.0",
-                       "LSUIElement": True}, f)
+    log = profile_dir(name) / ".launcher.log"
+    run = f"\\\"{uv}\\\" run --quiet --script \\\"{script}\\\""
+    tail = f" >> \\\"{log}\\\" 2>&1 &"
+    source = "\n".join([
+        "on run",
+        f'    do shell script "{run} start {name} --activate{tail}"',
+        "end run",
+        "on open location theURL",
+        f'    do shell script "{run} open-url {name} " & quoted form of theURL & "{tail}"',
+        "end open location",
+        "on open theFiles",
+        "    repeat with f in theFiles",
+        f'        do shell script "{run} open-url {name} " & quoted form of ("file://" & POSIX path of f) & "{tail}"',
+        "    end repeat",
+        "end open",
+    ])
+    if app.exists():
+        shutil.rmtree(app)
+    app.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["osacompile", "-o", str(app), "-e", source], check=True, capture_output=True)
+    info = app / "Contents/Info.plist"
+    plist = plistlib.loads(info.read_bytes())
+    plist.pop("CFBundleIconName", None)  # use applet.icns (our badge), not the asset catalog's script icon
+    plist.update({
+        "CFBundleIdentifier": f"dev.chrome-agents.launcher.{name}",
+        "CFBundleName": f"Chrome ({name})", "CFBundleDisplayName": f"Chrome ({name})",
+        "CFBundleIconFile": "applet", "LSUIElement": True,
+        "CFBundleURLTypes": [{"CFBundleURLName": f"Chrome ({name}) web link", "CFBundleURLSchemes": ["http", "https"],
+                              "CFBundleTypeRole": "Viewer"}],
+        "CFBundleDocumentTypes": [{"CFBundleTypeName": "HTML document", "CFBundleTypeRole": "Viewer",
+                                   "LSItemContentTypes": ["public.html", "public.xhtml"]}],
+    })
+    info.write_bytes(plistlib.dumps(plist))
+    (app / "Contents/Resources/Assets.car").unlink(missing_ok=True)
     icon = HOME / f"icons/icon-{name}.png"
     if icon.exists():
-        mac_set_icon(app, icon)
+        from PIL import Image
+        Image.open(icon).convert("RGBA").save(app / "Contents/Resources/applet.icns")
+    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(app)], capture_output=True)
     subprocess.run(["/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
                     "-f", str(app)], capture_output=True)
     return app
@@ -644,6 +672,15 @@ def cli() -> None:
                   activate: bool = typer.Option(False, "--activate", help="Bring the browser to the front (for the user's own launches, never agents)")) -> None:
         """Start a project's browser in the background if its port is down."""
         start(project, when_on_desktop=when_on_desktop, activate=activate)
+
+    @app.command("open-url", hidden=True)
+    def open_url_cmd(project: str, url: str) -> None:
+        """(launchers) Open a link in a project's browser, starting it first if needed."""
+        start(project, quiet=True)
+        # A second Chrome process on the same user-data-dir hands the link to the running instance and exits.
+        subprocess.run([str(mac_app(project) / "Contents/MacOS/Google Chrome") if SYSTEM == "Darwin" else chrome_binary(),
+                        f"--user-data-dir={profile_dir(project)}", "--profile-directory=Default", url],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
 
     @app.command("launchers")
     def launchers_cmd() -> None:
